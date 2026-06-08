@@ -254,6 +254,9 @@ class DashScopeVideoGenerationAdapter:
 
     def build_generation_prompt(self, prompt: str) -> str:
         return (
+            "Create a cohesive cinematic image-to-video shot with smooth camera movement, "
+            "natural character motion, stable identities, coherent lighting, realistic depth, "
+            "and no subtitles, captions, logos, watermarks, or UI text. "
             "电影感短视频，保持参考图片中的角色和场景一致，动作自然，镜头稳定，"
             "角色必须真实站在场景中，匹配环境光照、色温、透视和接触阴影，"
             "不要纯色背景，不要绿幕/蓝幕/白底，不要贴纸感，不要抠图边缘，"
@@ -271,9 +274,23 @@ class DashScopeVideoGenerationAdapter:
         reference_image_paths: list[Path] | None = None,
         duration_seconds: int | None = None,
     ) -> None:
+        target = asset_root / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+
         image_reference = reference_image_url
-        if reference_image_path:
-            image_reference = _encode_image_data_url(reference_image_path)
+        reference_frame_path = reference_image_path
+        if reference_image_paths and len(reference_image_paths) > 1:
+            composed_reference = _compose_video_reference_frame(
+                target=target.with_suffix(".reference.png"),
+                assets=reference_image_paths,
+                width=1280,
+                height=720,
+            )
+            if composed_reference:
+                reference_frame_path = composed_reference
+                image_reference = None
+        if reference_frame_path:
+            image_reference = _encode_image_data_url(reference_frame_path)
         target_duration_seconds = duration_seconds or self.duration
 
         payload = {
@@ -316,8 +333,6 @@ class DashScopeVideoGenerationAdapter:
                 self.poll_interval_seconds,
             )
             video_url = _extract_dashscope_video_url(result)
-            target = asset_root / relative_path
-            target.parent.mkdir(parents=True, exist_ok=True)
             video_bytes = _fetch_video_url(self.client, video_url)
             _validate_video_bytes(video_bytes)
             target.write_bytes(video_bytes)
@@ -570,6 +585,82 @@ def _write_h5_composition(
     )
 
 
+def _compose_video_reference_frame(
+    target: Path,
+    assets: list[Path],
+    width: int,
+    height: int,
+) -> Path | None:
+    if len(assets) < 2:
+        return None
+
+    try:
+        ffmpeg = _resolve_ffmpeg_path()
+    except UpstreamVideoGenerationError:
+        return None
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    background_asset = assets[-1]
+    character_assets = assets[:-1][:2]
+    command_inputs = ["-i", str(background_asset)]
+    for asset in character_assets:
+        command_inputs.extend(["-i", str(asset)])
+
+    filters = [
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width}:{height},setsar=1,format=rgba[base]"
+    ]
+    current = "base"
+    character_height = int(height * 0.64)
+    for index, _asset in enumerate(character_assets):
+        input_index = index + 1
+        visible_label = f"refchar{index}_visible"
+        shadow_source_label = f"refchar{index}_shadow_source"
+        shadow_label = f"refchar{index}_shadow"
+        shadow_mix_label = f"refshadowmix{index}"
+        output_label = f"refmix{index}"
+        x_position = int(width * 0.12) if index == 0 else int(width * 0.68)
+        y_position = height - character_height - int(height * 0.08)
+        filters.append(
+            f"[{input_index}:v]scale=960:-1:flags=lanczos,crop=iw/3:ih:0:0,"
+            f"scale=-1:{character_height}:flags=lanczos,format=rgba,"
+            f"colorkey=0xFFFFFF:0.22:0.08,"
+            f"eq=brightness=-0.035:saturation=0.92:contrast=1.06,"
+            f"colorchannelmixer=aa=0.97,split[{visible_label}][{shadow_source_label}]"
+        )
+        filters.append(
+            f"[{shadow_source_label}]lutrgb=r=0:g=0:b=0,"
+            f"colorchannelmixer=aa=0.34,boxblur=18:2[{shadow_label}]"
+        )
+        filters.append(
+            f"[{current}][{shadow_label}]overlay=x={x_position + 22}:"
+            f"y={y_position + 34}[{shadow_mix_label}]"
+        )
+        filters.append(
+            f"[{shadow_mix_label}][{visible_label}]overlay=x={x_position}:"
+            f"y={y_position}[{output_label}]"
+        )
+        current = output_label
+    filters.append(f"[{current}]format=rgb24[out]")
+
+    command = [
+        ffmpeg,
+        "-y",
+        *command_inputs,
+        "-filter_complex",
+        ";".join(filters),
+        "-map",
+        "[out]",
+        "-frames:v",
+        "1",
+        str(target),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0 or not target.exists():
+        return None
+    return target
+
+
 def _render_timeline_with_ffmpeg(
     target: Path,
     timeline: dict[str, Any],
@@ -578,9 +669,7 @@ def _render_timeline_with_ffmpeg(
     height: int,
     fps: int,
 ) -> None:
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise UpstreamVideoGenerationError("ffmpeg is required for H5/Remotion rendering")
+    ffmpeg = _resolve_ffmpeg_path()
 
     inputs: list[str] = []
     filters: list[str] = []
@@ -631,6 +720,34 @@ def _render_timeline_with_ffmpeg(
         raise UpstreamVideoGenerationError(
             f"ffmpeg render failed: {result.stderr[-1000:]}"
         )
+
+
+def _resolve_ffmpeg_path() -> str:
+    configured_path = os.getenv("FFMPEG_PATH", "").strip().strip('"').strip("'")
+    if configured_path:
+        expanded_path = Path(
+            os.path.expandvars(os.path.expanduser(configured_path))
+        )
+        if expanded_path.is_file():
+            return str(expanded_path)
+
+        resolved_from_path = shutil.which(configured_path)
+        if resolved_from_path:
+            return resolved_from_path
+
+        raise UpstreamVideoGenerationError(
+            "FFMPEG_PATH does not point to an existing ffmpeg executable: "
+            f"{configured_path}"
+        )
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        return ffmpeg
+
+    raise UpstreamVideoGenerationError(
+        "ffmpeg is required for H5/Remotion rendering. Install ffmpeg and add it "
+        "to PATH, or set FFMPEG_PATH to the full path of ffmpeg.exe."
+    )
 
 
 def _build_layered_scene_filter(

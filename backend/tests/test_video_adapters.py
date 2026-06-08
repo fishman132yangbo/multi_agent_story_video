@@ -17,6 +17,7 @@ from app.video_adapters import (
     _extract_dashscope_video_url,
     _build_layered_scene_filter,
     _normalize_timeline,
+    _resolve_ffmpeg_path,
     _validate_video_bytes,
 )
 
@@ -64,6 +65,21 @@ def test_build_video_adapter_from_env_defaults_to_mock(monkeypatch) -> None:
     adapter = build_video_adapter_from_env()
 
     assert isinstance(adapter, MockVideoGenerationAdapter)
+
+
+def test_resolve_ffmpeg_path_uses_configured_executable(monkeypatch, tmp_path: Path) -> None:
+    ffmpeg = tmp_path / "ffmpeg.exe"
+    ffmpeg.write_bytes(b"")
+    monkeypatch.setenv("FFMPEG_PATH", str(ffmpeg))
+
+    assert _resolve_ffmpeg_path() == str(ffmpeg)
+
+
+def test_resolve_ffmpeg_path_reports_missing_configured_executable(monkeypatch) -> None:
+    monkeypatch.setenv("FFMPEG_PATH", "C:\\missing\\ffmpeg.exe")
+
+    with pytest.raises(UpstreamVideoGenerationError, match="FFMPEG_PATH"):
+        _resolve_ffmpeg_path()
 
 
 def test_dashscope_video_prompt_requires_environment_integration() -> None:
@@ -237,6 +253,64 @@ def test_dashscope_video_adapter_downloads_result(tmp_path: Path) -> None:
     assert b'"img_url"' not in submit_request.content
     assert b'"resolution":"720P"' in submit_request.content
     assert b'"duration":9' in submit_request.content
+
+
+def test_dashscope_video_adapter_prefers_composed_reference_frame(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    original_reference = tmp_path / "first_frame.png"
+    original_reference.write_bytes(b"original")
+    background = tmp_path / "background.png"
+    background.write_bytes(b"background")
+    composed_reference = tmp_path / "composed_reference.png"
+    composed_reference.write_bytes(b"composed")
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+    def compose_reference(**_kwargs):
+        return composed_reference
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if str(request.url).endswith("/api/v1/services/aigc/video-generation/video-synthesis"):
+            return httpx.Response(200, json={"output": {"task_id": "task-video-123"}})
+        if str(request.url).endswith("/api/v1/tasks/task-video-123"):
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_status": "SUCCEEDED",
+                        "video_url": "https://example.com/generated.mp4",
+                    }
+                },
+            )
+        if str(request.url) == "https://example.com/generated.mp4":
+            return httpx.Response(200, content=mp4_bytes)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "app.video_adapters._compose_video_reference_frame",
+        compose_reference,
+    )
+    adapter = DashScopeVideoGenerationAdapter(
+        api_key="dashscope-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        poll_interval_seconds=0,
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/final_video.mp4",
+        prompt="cinematic shot",
+        reference_image_path=original_reference,
+        reference_image_paths=[original_reference, background],
+        duration_seconds=5,
+    )
+
+    submit_request = requests[0]
+    assert b"Y29tcG9zZWQ=" in submit_request.content
+    assert b"b3JpZ2luYWw=" not in submit_request.content
 
 
 def test_extract_dashscope_video_task_id_and_url() -> None:
