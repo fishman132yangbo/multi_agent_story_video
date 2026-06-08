@@ -1,0 +1,6 @@
+backend/.venv/
+backend/.env
+backend/generated_assets/
+__pycache__/
+.pytest_cache/
+*.pyc

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Story Video Agent Studio</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23122833'/%3E%3Cpath d='M20 17v30l27-15z' fill='%23fffaf0'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Multi-Agent Studio</p>
+          <h1>文本到视频创意生产工作台</h1>
+        </div>
+        <div class="status-strip" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="api-status">API Ready</span>
+        </div>
+      </header>
+
+      <section class="workspace" aria-label="创意生产工作台">
+        <aside class="panel input-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">Prompt</p>
+              <h2>故事输入</h2>
+            </div>
+          </div>
+
+          <textarea id="story-prompt" rows="10">黄昏的赛博城市里，女侦探林岚穿着灰色风衣，追踪一个戴银色面具的神秘人。雨水打在霓虹灯牌上，街道空旷而危险。</textarea>
+
+          <div class="button-row">
+            <button id="run-button" class="primary-button" type="button">
+              <span>▶</span>
+              <span>生成图片资产</span>
+            </button>
+            <button id="video-button" class="ghost-button" type="button" disabled>
+              <span>▣</span>
+              <span>生成视频</span>
+            </button>
+            <button id="retry-button" class="ghost-button" type="button" disabled>
+              <span>↻</span>
+              <span>重试任务</span>
+            </button>
+          </div>
+
+          <div class="metric-grid" aria-label="任务指标">
+            <div>
+              <span>人物</span>
+              <strong id="metric-characters">--</strong>
+            </div>
+            <div>
+              <span>资产</span>
+              <strong id="metric-assets">--</strong>
+            </div>
+            <div>
+              <span>镜头</span>
+              <strong id="metric-shots">--</strong>
+            </div>
+          </div>
+
+          <div class="note-block">
+            <strong>第一版说明</strong>
+            <p>当前使用本地 mock Agent 和 SVG 资产生成，流程、State、前后端交互已经按真实模型接入方式预留。</p>
+          </div>
+        </aside>
+
+        <section class="panel process-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">Agents</p>
+              <h2>协作流程</h2>
+            </div>
+            <span id="stage-badge" class="stage-badge">未开始</span>
+          </div>
+
+          <ol id="agent-timeline" class="agent-timeline"></ol>
+        </section>
+
+        <section class="panel facts-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">Story State</p>
+              <h2>结构化故事</h2>
+            </div>
+          </div>
+
+          <div id="facts-grid" class="facts-grid empty-state">等待生成结果。</div>
+        </section>
+      </section>
+
+      <section class="asset-section" aria-label="生成资产">
+        <div class="section-heading">
+          <div>
+            <p class="section-label">Assets</p>
+            <h2>人物三视图与背景图</h2>
+          </div>
+        </div>
+        <div id="asset-gallery" class="asset-gallery empty-state">生成后展示 mock 图片资产。</div>
+      </section>
+
+      <section class="bottom-grid" aria-label="视频分镜和预览">
+        <section class="panel storyboard-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">Storyboard</p>
+              <h2>三镜头分镜</h2>
+            </div>
+          </div>
+          <div id="storyboard-list" class="storyboard-list empty-state">等待分镜生成。</div>
+        </section>
+
+        <section class="panel reel-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="section-label">Mock Reel</p>
+              <h2>视频预览</h2>
+            </div>
+            <span id="video-duration" class="stage-badge">-- 秒</span>
+          </div>
+          <div id="reel-preview" class="reel-preview empty-state">最终预览会使用分镜和参考资产展示。</div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>
