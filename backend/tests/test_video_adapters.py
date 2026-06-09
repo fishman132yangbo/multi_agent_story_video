@@ -11,6 +11,7 @@ from app.video_adapters import (
     H5RemotionVideoGenerationAdapter,
     LocalTimelinePlanner,
     MockVideoGenerationAdapter,
+    OpenAITimelinePlanner,
     UpstreamVideoGenerationError,
     build_video_adapter_from_env,
     _extract_dashscope_video_task_id,
@@ -59,6 +60,22 @@ def test_build_video_adapter_from_env_supports_deepseek_remotion(monkeypatch) ->
     assert adapter.file_extension == "mp4"
 
 
+def test_build_video_adapter_from_env_supports_openai_h5(monkeypatch) -> None:
+    monkeypatch.setenv("VIDEO_PROVIDER", "openai-h5")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setenv("OPENAI_VIDEO_MODEL", "gpt-5.5")
+    monkeypatch.setenv("VIDEO_DURATION_SECONDS", "9")
+
+    adapter = build_video_adapter_from_env()
+
+    assert isinstance(adapter, H5RemotionVideoGenerationAdapter)
+    assert adapter.provider == "openai-h5"
+    assert adapter.model_name == "gpt-5.5"
+    assert adapter.file_extension == "mp4"
+    assert adapter.duration_seconds == 9
+
+
 def test_build_video_adapter_from_env_defaults_to_mock(monkeypatch) -> None:
     monkeypatch.delenv("VIDEO_PROVIDER", raising=False)
 
@@ -92,6 +109,81 @@ def test_dashscope_video_prompt_requires_environment_integration() -> None:
     assert "接触阴影" in prompt
     assert "不要纯色背景" in prompt
     assert "不要贴纸感" in prompt
+
+
+def test_dashscope_text_only_video_prompt_does_not_require_reference_image() -> None:
+    adapter = DashScopeVideoGenerationAdapter(api_key="dashscope-key")
+
+    prompt = adapter.build_generation_prompt(
+        "夜晚的月光森林里，精灵弓手艾拉寻找古老遗迹。",
+        has_reference_image=False,
+    )
+
+    assert "text-to-video" in prompt
+    assert "直接根据故事生成完整画面" in prompt
+    assert "保持参考图片" not in prompt
+
+
+def test_dashscope_video_adapter_supports_text_only_generation(tmp_path: Path) -> None:
+    requests: list[httpx.Request] = []
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if str(request.url).endswith("/api/v1/services/aigc/video-generation/video-synthesis"):
+            return httpx.Response(200, json={"output": {"task_id": "task-video-456"}})
+        if str(request.url).endswith("/api/v1/tasks/task-video-456"):
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_status": "SUCCEEDED",
+                        "video_url": "https://example.com/text-video.mp4",
+                    }
+                },
+            )
+        if str(request.url) == "https://example.com/text-video.mp4":
+            return httpx.Response(200, content=mp4_bytes)
+        return httpx.Response(404)
+
+    adapter = DashScopeVideoGenerationAdapter(
+        api_key="dashscope-key",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        poll_interval_seconds=0,
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/final_video.mp4",
+        prompt="夜晚的月光森林里，精灵弓手艾拉寻找古老遗迹。",
+        duration_seconds=8,
+    )
+
+    submit_request = requests[0]
+    assert (tmp_path / "task_123/final_video.mp4").read_bytes() == mp4_bytes
+    assert b"wan2.6-t2v" in submit_request.content
+    assert b'"media"' not in submit_request.content
+    assert b'"prompt"' in submit_request.content
+    assert b'"size":"1280*720"' in submit_request.content
+    assert b'"resolution"' not in submit_request.content
+    assert b'"duration":8' in submit_request.content
+
+
+def test_dashscope_video_adapter_rejects_i2v_model_without_reference_image(
+    tmp_path: Path,
+) -> None:
+    adapter = DashScopeVideoGenerationAdapter(
+        api_key="dashscope-key",
+        model_name="wan2.7-i2v-2026-04-25",
+    )
+
+    with pytest.raises(UpstreamVideoGenerationError, match="requires input.media"):
+        adapter.generate(
+            asset_root=tmp_path,
+            relative_path="task_123/final_video.mp4",
+            prompt="夜晚的月光森林里，精灵弓手艾拉寻找古老遗迹。",
+            duration_seconds=8,
+        )
 
 
 def test_deepseek_timeline_planner_calls_chat_completion() -> None:
@@ -132,6 +224,49 @@ def test_deepseek_timeline_planner_calls_chat_completion() -> None:
     assert str(requests[0].url) == "https://api.deepseek.com/chat/completions"
 
 
+def test_openai_timeline_planner_calls_chat_completion() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"scenes":[{"title":"开场","caption":"林岚进入雨夜街道",'
+                                '"duration_seconds":4,"asset_index":0,"motion":"slow_zoom"}]}'
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    planner = OpenAITimelinePlanner(
+        api_key="openai-key",
+        base_url="https://relay.example.com/v1",
+        model_name="gpt-5.5",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    timeline = planner.plan(
+        prompt="黄昏赛博城市，林岚追踪神秘人",
+        asset_names=[],
+        duration_seconds=4,
+    )
+
+    assert timeline["scenes"][0]["title"] == "开场"
+    assert timeline["scenes"][0]["asset_index"] == 0
+    submit_request = requests[0]
+    assert submit_request.headers["Authorization"] == "Bearer openai-key"
+    assert str(submit_request.url) == "https://relay.example.com/v1/chat/completions"
+    assert b'"model":"gpt-5.5"' in submit_request.content
+    assert b'"response_format":{"type":"json_object"}' in submit_request.content
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
 def test_h5_remotion_adapter_renders_valid_mp4_and_html(tmp_path: Path) -> None:
     image_a = tmp_path / "asset_001.png"
@@ -161,6 +296,32 @@ def test_h5_remotion_adapter_renders_valid_mp4_and_html(tmp_path: Path) -> None:
     assert 'class="background"' in composition_html
     assert "character character-1" in composition_html
     assert "walk-one" in composition_html
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is required")
+def test_h5_remotion_adapter_renders_text_only_valid_mp4_and_html(tmp_path: Path) -> None:
+    adapter = H5RemotionVideoGenerationAdapter(
+        timeline_planner=LocalTimelinePlanner(),
+        provider="openai-h5",
+        duration_seconds=2,
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/final_video.mp4",
+        prompt="林岚走入雨夜赛博城市，电影感镜头",
+    )
+
+    target = tmp_path / "task_123/final_video.mp4"
+    composition = tmp_path / "task_123/final_video.html"
+    assert target.exists()
+    assert target.stat().st_size > 1000
+    assert target.read_bytes()[4:8] == b"ftyp"
+    assert composition.exists()
+    composition_html = composition.read_text(encoding="utf-8")
+    assert "Remotion-style H5 composition" in composition_html
+    assert "synthetic-background" in composition_html
+    assert "kinetic-shape" in composition_html
 
 
 def test_layered_scene_filter_keys_out_studio_background_and_adds_shadow() -> None:
@@ -227,6 +388,8 @@ def test_dashscope_video_adapter_downloads_result(tmp_path: Path) -> None:
 
     adapter = DashScopeVideoGenerationAdapter(
         api_key="dashscope-key",
+        model_name="wan2.7-i2v-2026-04-25",
+        resolution="720P",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
         poll_interval_seconds=0,
     )
@@ -295,6 +458,7 @@ def test_dashscope_video_adapter_prefers_composed_reference_frame(
     )
     adapter = DashScopeVideoGenerationAdapter(
         api_key="dashscope-key",
+        model_name="wan2.7-i2v-2026-04-25",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
         poll_interval_seconds=0,
     )

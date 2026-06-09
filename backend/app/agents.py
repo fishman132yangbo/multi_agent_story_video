@@ -13,6 +13,7 @@ from app.schemas import (
     PromptSpec,
     Shot,
     StoryCharacter,
+    StoryEvent,
     StoryFacts,
     WorldBible,
 )
@@ -36,6 +37,82 @@ class HeuristicStoryAnalysisAdapter:
 
     def analyze(self, user_prompt: str) -> StoryFacts:
         return parse_story(user_prompt)
+
+
+def _story_analysis_messages(user_prompt: str, max_duration_seconds: int) -> list[dict[str, str]]:
+    return [
+        {
+            "role": "system",
+            "content": (
+                "你是短视频故事分析 Agent。只返回 JSON，不要 markdown。"
+                "JSON schema: {\"events\":[{\"event_id\":string,\"order\":number,"
+                "\"summary\":string,\"characters\":[string],\"location\":string,"
+                "\"action\":string}],\"characters\":[{\"name\":string,"
+                "\"role\":string,\"traits\":[string]}],\"background\":string,"
+                "\"time_of_day\":string,\"weather\":string,\"mood\":string,"
+                "\"core_action\":string,\"visual_style\":string,"
+                "\"recommended_duration_seconds\":number,"
+                "\"duration_reason\":string}。"
+                "characters 只返回故事中需要生成可视形象的主要人物，最多 2 个，"
+                "不要把道具、无人机、建筑、路人、群众或背景元素当成人物。"
+                "recommended_duration_seconds 必须由故事复杂度、人物数量、动作节奏和镜头需求决定，"
+                f"但这是短视频，时长必须在 3 到 {max_duration_seconds} 秒之间，"
+                "单句短提示词通常推荐 6 到 10 秒，只有明确包含多场景、多动作或复杂转折时才接近上限，"
+                "不要固定为某个默认值。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"请分析这个视频提示词并给出推荐视频时长：{user_prompt}",
+        },
+    ]
+
+
+class OpenAIStoryAnalysisAdapter:
+    provider = "openai"
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        model_name: str = "gpt-4.1-mini",
+        client: httpx.Client | None = None,
+        max_duration_seconds: int = 15,
+    ) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.model_name = model_name
+        self.client = client or httpx.Client(timeout=120)
+        self.max_duration_seconds = max(3, max_duration_seconds)
+
+    def analyze(self, user_prompt: str) -> StoryFacts:
+        response = self.client.post(
+            f"{self.base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": self.model_name,
+                "messages": _story_analysis_messages(
+                    user_prompt,
+                    self.max_duration_seconds,
+                ),
+                "temperature": 0.2,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        if response.status_code >= 400:
+            raise UpstreamStoryAnalysisError(
+                f"Story analysis request failed with {response.status_code}: {response.text[:1000]}"
+            )
+        data = response.json()
+        content = _extract_chat_completion_content(data)
+        return _coerce_story_facts(
+            _parse_story_analysis_json(content),
+            user_prompt,
+            self.max_duration_seconds,
+        )
 
 
 class DeepSeekStoryAnalysisAdapter:
@@ -64,30 +141,10 @@ class DeepSeekStoryAnalysisAdapter:
             },
             json={
                 "model": self.model_name,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "你是短视频故事分析 Agent。只返回 JSON，不要 markdown。"
-                            "JSON schema: {\"characters\":[{\"name\":string,"
-                            "\"role\":string,\"traits\":[string]}],\"background\":string,"
-                            "\"time_of_day\":string,\"weather\":string,\"mood\":string,"
-                            "\"core_action\":string,\"visual_style\":string,"
-                            "\"recommended_duration_seconds\":number,"
-                            "\"duration_reason\":string}。"
-                            "characters 只返回故事中需要生成可视形象的主要人物，最多 2 个，"
-                            "不要把道具、无人机、建筑、路人、群众或背景元素当成人物。"
-                            "recommended_duration_seconds 必须由故事复杂度、人物数量、动作节奏和镜头需求决定，"
-                            f"但这是短视频，时长必须在 3 到 {self.max_duration_seconds} 秒之间，"
-                            "单句短提示词通常推荐 6 到 10 秒，只有明确包含多场景、多动作或复杂转折时才接近上限，"
-                            "不要固定为某个默认值。"
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"请分析这个视频提示词并给出推荐视频时长：{user_prompt}",
-                    },
-                ],
+                "messages": _story_analysis_messages(
+                    user_prompt,
+                    self.max_duration_seconds,
+                ),
                 "temperature": 0.2,
             },
         )
@@ -96,7 +153,7 @@ class DeepSeekStoryAnalysisAdapter:
                 f"Story analysis request failed with {response.status_code}: {response.text[:1000]}"
             )
         data = response.json()
-        content = data["choices"][0]["message"]["content"]
+        content = _extract_chat_completion_content(data)
         return _coerce_story_facts(
             _parse_story_analysis_json(content),
             user_prompt,
@@ -115,6 +172,33 @@ def build_story_analysis_adapter_from_env() -> StoryAnalysisAdapter:
 
     if provider in ("", "heuristic", "mock", "local", "rules"):
         return HeuristicStoryAnalysisAdapter()
+
+    if provider in ("openai", "gpt"):
+        api_key = (
+            os.getenv("STORY_ANALYSIS_API_KEY", "").strip()
+            or os.getenv("OPENAI_API_KEY", "").strip()
+        )
+        if not api_key:
+            raise ValueError(
+                "STORY_ANALYSIS_API_KEY or OPENAI_API_KEY is required when STORY_ANALYSIS_PROVIDER=openai"
+            )
+        base_url = (
+            os.getenv("STORY_ANALYSIS_BASE_URL", "").strip()
+            or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip()
+        )
+        model_name = (
+            os.getenv("STORY_ANALYSIS_MODEL", "").strip()
+            or os.getenv("OPENAI_STORY_MODEL", "gpt-4.1-mini").strip()
+        )
+        max_duration_seconds = int(
+            os.getenv("STORY_ANALYSIS_MAX_DURATION_SECONDS", "15").strip()
+        )
+        return OpenAIStoryAnalysisAdapter(
+            api_key=api_key,
+            base_url=base_url,
+            model_name=model_name,
+            max_duration_seconds=max_duration_seconds,
+        )
 
     if provider in ("deepseek", "llm"):
         api_key = (
@@ -146,6 +230,28 @@ def build_story_analysis_adapter_from_env() -> StoryAnalysisAdapter:
     raise ValueError(f"Unsupported STORY_ANALYSIS_PROVIDER: {provider}")
 
 
+def _extract_chat_completion_content(data: dict[str, Any]) -> str:
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                return content
+        text = choices[0].get("text") if isinstance(choices[0], dict) else None
+        if isinstance(text, str) and text.strip():
+            return text
+
+    error = data.get("error")
+    if isinstance(error, dict):
+        detail = error.get("message") or error.get("code") or str(error)
+    else:
+        detail = str(error or data)[:500]
+    raise UpstreamStoryAnalysisError(
+        f"Story analysis response did not include choices content: {detail}"
+    )
+
+
 def parse_story(user_prompt: str) -> StoryFacts:
     characters = _extract_characters(user_prompt)
     background = _extract_background(user_prompt)
@@ -156,6 +262,11 @@ def parse_story(user_prompt: str) -> StoryFacts:
     visual_style = "cinematic cyberpunk" if any(token in user_prompt for token in ("赛博", "霓虹")) else "cinematic concept art"
 
     return StoryFacts(
+        events=_build_event_flow(
+            characters=characters,
+            background=background,
+            core_action=core_action,
+        ),
         characters=characters,
         background=background,
         time_of_day=time_of_day,
@@ -272,6 +383,52 @@ def build_image_prompts(
     return prompts
 
 
+def build_video_image_prompts(
+    character_bibles: list[CharacterBible],
+    environment_bibles: list[EnvironmentBible],
+    shot_list: list[Shot],
+) -> list[PromptSpec]:
+    prompts: list[PromptSpec] = []
+    for character in character_bibles[:2]:
+        prompts.append(
+            PromptSpec(
+                prompt_id=f"prompt_video_{character.character_id}_layer",
+                target_type="character_turnaround_sheet",
+                character_id=character.character_id,
+                prompt=(
+                    f"Full body character sheet for 2.5D video compositing of {character.name}, "
+                    f"{character.role}, {character.appearance}, wearing {character.outfit}, "
+                    "front view, side view, back view in one image, same character identity, "
+                    "clean plain light background, strong silhouette, full body visible, "
+                    f"consistent outfit, cinematic production art, {character.visual_style}"
+                ),
+                negative_prompt=character.negative_prompt,
+            )
+        )
+
+    environment = environment_bibles[0]
+    for shot in shot_list:
+        prompts.append(
+            PromptSpec(
+                prompt_id=f"prompt_{shot.shot_id}",
+                target_type="shot_background",
+                shot_id=shot.shot_id,
+                environment_id=environment.environment_id,
+                prompt=(
+                    f"Wide cinematic background plate for shot {shot.order}: {shot.title}. "
+                    f"Location: {environment.location}. Time: {environment.time_of_day}. "
+                    f"Weather: {environment.weather}. Lighting: {environment.lighting}. "
+                    f"Action context: {shot.action}. Camera: {shot.camera}. Mood: {shot.mood}. "
+                    f"Key elements: {', '.join(environment.key_elements)}. "
+                    f"{environment.visual_style}. Background only, no characters, no text, "
+                    "deep perspective, layered foreground/midground/background, 16:9 composition."
+                ),
+                negative_prompt="characters, people, readable text, subtitles, distorted perspective",
+            )
+        )
+    return prompts
+
+
 def build_storyboard(
     story_facts: StoryFacts,
     character_bibles: list[CharacterBible],
@@ -290,6 +447,11 @@ def build_storyboard(
             order=1,
             title="进入场景",
             duration_seconds=durations[0],
+            shot_size="medium shot",
+            composition=(
+                f"{first_character_name}位于画面三分线，{story_facts.background}作为纵深背景，"
+                "前景留出运动方向。"
+            ),
             characters=[character_ids[0]],
             environment_id=environment_id,
             action=f"{first_character_name}走入{story_facts.background}",
@@ -303,6 +465,11 @@ def build_storyboard(
             order=2,
             title="发现目标",
             duration_seconds=durations[1],
+            shot_size="close shot",
+            composition=(
+                f"{first_character_name}占据前景，{second_character_name}的线索位于画面边缘，"
+                "雨水或环境反光强化悬疑焦点。"
+            ),
             characters=character_ids[:2],
             environment_id=environment_id,
             action=f"{first_character_name}发现{second_character_name}的踪迹",
@@ -316,6 +483,11 @@ def build_storyboard(
             order=3,
             title="追踪继续",
             duration_seconds=durations[2],
+            shot_size="wide shot",
+            composition=(
+                f"角色沿{story_facts.background}的空间纵深移动，主体从画面一侧离开，"
+                "背景保留延展空间用于慢速摇镜。"
+            ),
             characters=character_ids,
             environment_id=environment_id,
             action=story_facts.core_action,
@@ -346,6 +518,13 @@ def _coerce_story_facts(
         fallback.characters,
     )
     return StoryFacts(
+        events=_select_story_events(
+            _coerce_story_events(data.get("events")),
+            fallback.events,
+            characters,
+            str(data.get("background") or fallback.background),
+            str(data.get("core_action") or fallback.core_action),
+        ),
         characters=characters,
         background=str(data.get("background") or fallback.background),
         time_of_day=str(data.get("time_of_day") or fallback.time_of_day),
@@ -360,6 +539,93 @@ def _coerce_story_facts(
         ),
         duration_reason=str(data.get("duration_reason") or fallback.duration_reason),
     )
+
+
+def _build_event_flow(
+    characters: list[StoryCharacter],
+    background: str,
+    core_action: str,
+) -> list[StoryEvent]:
+    first_character = characters[0].name if characters else "主角"
+    second_character = characters[1].name if len(characters) > 1 else "目标人物"
+    return [
+        StoryEvent(
+            event_id="event_001",
+            order=1,
+            summary=f"{first_character}进入{background}",
+            characters=[first_character],
+            location=background,
+            action="进入场景",
+        ),
+        StoryEvent(
+            event_id="event_002",
+            order=2,
+            summary=f"{first_character}发现{second_character}的线索",
+            characters=[first_character] + ([second_character] if len(characters) > 1 else []),
+            location=background,
+            action="发现目标",
+        ),
+        StoryEvent(
+            event_id="event_003",
+            order=3,
+            summary=core_action,
+            characters=[character.name for character in characters],
+            location=background,
+            action=core_action,
+        ),
+    ]
+
+
+def _select_story_events(
+    model_events: list[StoryEvent],
+    fallback_events: list[StoryEvent],
+    characters: list[StoryCharacter],
+    background: str,
+    core_action: str,
+) -> list[StoryEvent]:
+    events = model_events or fallback_events
+    if events:
+        return events[:5]
+    return _build_event_flow(characters, background, core_action)
+
+
+def _coerce_story_events(value: Any) -> list[StoryEvent]:
+    if not isinstance(value, list):
+        return []
+    events: list[StoryEvent] = []
+    for index, item in enumerate(value[:5], start=1):
+        if not isinstance(item, dict):
+            continue
+        summary = str(item.get("summary") or "").strip()
+        action = str(item.get("action") or summary).strip()
+        location = str(item.get("location") or "").strip()
+        if not summary and not action:
+            continue
+        raw_characters = item.get("characters") or []
+        characters = (
+            [str(character).strip() for character in raw_characters if str(character).strip()]
+            if isinstance(raw_characters, list)
+            else []
+        )
+        events.append(
+            StoryEvent(
+                event_id=str(item.get("event_id") or f"event_{index:03d}").strip(),
+                order=_coerce_positive_int(item.get("order"), index),
+                summary=summary or action,
+                characters=characters,
+                location=location or "故事主要场景",
+                action=action or summary,
+            )
+        )
+    return events
+
+
+def _coerce_positive_int(value: Any, fallback: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return number if number > 0 else fallback
 
 
 def _select_story_characters(

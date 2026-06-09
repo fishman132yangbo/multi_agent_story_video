@@ -2,15 +2,15 @@
 
 这是一个“文本到视频多 Agent 创意生产系统”的第一版可运行 MVP。
 
-当前版本使用本地 mock Agent 和 SVG 资产生成，重点是跑通完整前后端闭环：
+当前版本默认可用本地 mock 跑通完整闭环，也可以配置 GPT-Image-2、DeepSeek / OpenAI H5 时间线和 ffmpeg 生成真实图片与 MP4：
 
 ```text
 输入故事文本
- -> 解析人物、背景、时间、氛围、动作
+ -> 拆分事件流，解析人物、背景、时间、氛围、动作
  -> 生成人物设定和背景设定
- -> 生成人物三视图和背景图
- -> 生成三镜头分镜
- -> 生成 mock 视频预览
+ -> 生成三镜头分镜（景别、运镜、时长、构图）
+ -> 生成角色资产和分镜背景图
+ -> 合成最终 MP4
 ```
 
 ## 项目结构
@@ -111,7 +111,9 @@ GET /api/runtime-config
 说明：
 
 - `OPENAI_BASE_URL` 指向中转站的 OpenAI 兼容地址，通常以 `/v1` 结尾。
-- `OPENAI_IMAGE_MODEL=gpt-image-2` 会原样传给中转站。
+- `IMAGE_PROVIDER=openai` 默认会请求 `${OPENAI_BASE_URL}/images/generations`。
+- 默认请求体只包含 `model`、`prompt`、`size`，匹配常见中转站的 GPT-Image-2 调用方式。
+- 如果中转站支持 `quality` 或 `output_format`，可以额外配置 `OPENAI_IMAGE_QUALITY`、`OPENAI_IMAGE_OUTPUT_FORMAT`，后端会原样追加到请求体。
 - 如果直连 OpenAI 官方接口，需要把模型名换成官方支持的图片模型名。
 - 故事解析默认使用本地规则；配置 `STORY_ANALYSIS_PROVIDER=deepseek` 后，会先用大模型提取人物、背景、时间、动作、风格，并输出推荐视频时长。
 - 视频生成可以使用 DeepSeek 生成 Remotion-style H5 时间线，再用本地 ffmpeg 合成 MP4。
@@ -213,9 +215,27 @@ GET /api/creative-tasks/{task_id}
 POST /api/creative-tasks/{task_id}/retry
 ```
 
+基于创意任务生成视频：
+
+```text
+POST /api/creative-tasks/{task_id}/generate-video
+```
+
+直接创建视频任务：
+
+```text
+POST /api/video-tasks
+```
+
+重试直接视频任务：
+
+```text
+POST /api/video-tasks/{task_id}/retry
+```
+
 ## 当前边界
 
-- 默认图片资产是本地生成的 mock SVG；配置 `IMAGE_PROVIDER=dashscope` 后会通过千问 / DashScope 生成 PNG。
+- 默认图片资产是本地生成的 mock SVG；配置 `IMAGE_PROVIDER=openai` 后会通过 OpenAI 兼容 Images API 调用 GPT-Image-2，配置 `IMAGE_PROVIDER=dashscope` 后会通过千问 / DashScope 生成 PNG。
 - 默认视频是本地 mock MP4；配置 `VIDEO_PROVIDER=deepseek-remotion` 后会通过 DeepSeek 规划时间线并用 ffmpeg 合成真实 MP4。
 - 任务存储是内存字典，服务重启后任务会丢失。
 - H5/Remotion-style 方案不是视频模型直接生成动态内容，而是用图片资产、时间线和本地渲染合成视频。

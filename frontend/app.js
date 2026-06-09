@@ -1,6 +1,5 @@
 const promptInput = document.querySelector("#story-prompt");
 const runButton = document.querySelector("#run-button");
-const videoButton = document.querySelector("#video-button");
 const retryButton = document.querySelector("#retry-button");
 const apiStatus = document.querySelector("#api-status");
 const stageBadge = document.querySelector("#stage-badge");
@@ -16,27 +15,26 @@ const metricShots = document.querySelector("#metric-shots");
 
 let currentTask = null;
 
-runButton.addEventListener("click", () => createTask());
-videoButton.addEventListener("click", () => generateVideo());
+runButton.addEventListener("click", () => createVideoTask());
 retryButton.addEventListener("click", () => retryTask());
 
-async function createTask() {
+async function createVideoTask() {
   const userPrompt = promptInput.value.trim();
   if (!userPrompt) {
     showError("请输入一段故事或场景描述。");
     return;
   }
 
-  setBusy(true, "生成图片中");
+  setBusy(true, "生成视频中");
   try {
-    const response = await fetch("/api/creative-tasks", {
+    const response = await fetch("/api/video-tasks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_prompt: userPrompt }),
     });
     currentTask = await readJson(response);
     renderTask(currentTask);
-    apiStatus.textContent = "Task Ready";
+    apiStatus.textContent = "Video Ready";
   } catch (error) {
     showError(error.message);
   } finally {
@@ -49,30 +47,12 @@ async function retryTask() {
 
   setBusy(true, "重试中");
   try {
-    const response = await fetch(`/api/creative-tasks/${currentTask.task_id}/retry`, {
+    const response = await fetch(`/api/video-tasks/${currentTask.task_id}/retry`, {
       method: "POST",
     });
     currentTask = await readJson(response);
     renderTask(currentTask);
     apiStatus.textContent = "Retry Ready";
-  } catch (error) {
-    showError(error.message);
-  } finally {
-    setBusy(false, "API Ready");
-  }
-}
-
-async function generateVideo() {
-  if (!currentTask) return;
-
-  setBusy(true, "生成视频中");
-  try {
-    const response = await fetch(`/api/creative-tasks/${currentTask.task_id}/generate-video`, {
-      method: "POST",
-    });
-    currentTask = await readJson(response);
-    renderTask(currentTask);
-    apiStatus.textContent = "Video Ready";
   } catch (error) {
     showError(error.message);
   } finally {
@@ -90,7 +70,6 @@ async function readJson(response) {
 
 function setBusy(isBusy, label) {
   runButton.disabled = isBusy;
-  videoButton.disabled = isBusy || !currentTask || !currentTask.image_assets?.length;
   retryButton.disabled = isBusy || !currentTask;
   apiStatus.textContent = label;
 }
@@ -98,7 +77,6 @@ function setBusy(isBusy, label) {
 function renderTask(task) {
   stageBadge.textContent = stageLabel(task.current_stage);
   retryButton.disabled = false;
-  videoButton.disabled = !task.image_assets.length;
   metricCharacters.textContent = task.character_bibles.length;
   metricAssets.textContent = task.image_assets.length;
   metricShots.textContent = task.shot_list.length;
@@ -135,7 +113,11 @@ function renderFacts(task) {
   }
 
   factsGrid.className = "facts-grid";
+  const eventSummary = (facts.events || [])
+    .map((event) => `${event.order}. ${event.summary || event.action}`)
+    .join(" / ");
   factsGrid.innerHTML = [
+    factItem("事件流", eventSummary),
     factItem("人物", facts.characters.map((item) => item.name).join(" / ")),
     factItem("背景", facts.background),
     factItem("时间", facts.time_of_day),
@@ -154,7 +136,7 @@ function factItem(label, value) {
 function renderAssets(task) {
   if (!task.image_assets.length) {
     assetGallery.className = "asset-gallery empty-state";
-    assetGallery.textContent = "生成后展示 mock 图片资产。";
+    assetGallery.textContent = "等待图片资产生成。";
     return;
   }
 
@@ -194,7 +176,8 @@ function renderStoryboard(task) {
           <div>
             <h3>${escapeHtml(shot.title)} · ${shot.duration_seconds}s</h3>
             <p>${escapeHtml(shot.action)}</p>
-            <p>${escapeHtml(shot.camera)}</p>
+            <p>${escapeHtml(shot.shot_size || "景别未指定")} / ${escapeHtml(shot.camera)}</p>
+            <p>${escapeHtml(shot.composition || "构图未指定")}</p>
           </div>
         </article>
       `,
@@ -205,7 +188,7 @@ function renderStoryboard(task) {
 function renderReel(task) {
   if (!task.final_video) {
     reelPreview.className = "reel-preview empty-state";
-    reelPreview.textContent = "最终预览会使用分镜和参考资产展示。";
+    reelPreview.textContent = "最终视频会在生成完成后展示。";
     videoDuration.textContent = "-- 秒";
     return;
   }
@@ -273,6 +256,7 @@ function stageLabel(stage) {
     image_assets_generated: "图片资产",
     image_qa_passed: "视觉 QA",
     storyboard_ready: "分镜完成",
+    story_analysis_fallback: "本地解析兜底",
     video_clips_generated: "视频片段",
     finalized: "已完成",
     retrying: "重试",

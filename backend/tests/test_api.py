@@ -5,8 +5,13 @@ for key in (
     "IMAGE_PROVIDER",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
+    "OPENAI_IMAGE_ENDPOINT",
     "OPENAI_IMAGE_MODEL",
     "OPENAI_IMAGE_SIZE",
+    "OPENAI_STORY_MODEL",
+    "OPENAI_VIDEO_API_KEY",
+    "OPENAI_VIDEO_BASE_URL",
+    "OPENAI_VIDEO_MODEL",
     "VIDEO_PROVIDER",
     "STORY_ANALYSIS_PROVIDER",
     "STORY_ANALYSIS_API_KEY",
@@ -66,7 +71,9 @@ def test_load_local_env_overrides_previous_project_environment(
             [
                 "IMAGE_PROVIDER=openai",
                 "OPENAI_API_KEY=test-key",
+                "OPENAI_IMAGE_ENDPOINT=chat_completions",
                 "OPENAI_IMAGE_MODEL=gpt-image-2",
+                "OPENAI_STORY_MODEL=gpt-4.1-mini",
             ]
         ),
         encoding="utf-8",
@@ -77,6 +84,8 @@ def test_load_local_env_overrides_previous_project_environment(
     assert "OPENAI_BASE_URL" not in os.environ
     assert os.environ["IMAGE_PROVIDER"] == "openai"
     assert os.environ["OPENAI_API_KEY"] == "test-key"
+    assert os.environ["OPENAI_IMAGE_ENDPOINT"] == "chat_completions"
+    assert os.environ["OPENAI_STORY_MODEL"] == "gpt-4.1-mini"
 
 
 def test_create_and_get_creative_task() -> None:
@@ -92,6 +101,8 @@ def test_create_and_get_creative_task() -> None:
     assert created["task_id"].startswith("task_")
     assert created["current_stage"] == "image_qa_passed"
     assert created["story_facts"]["characters"][0]["name"] == "林岚"
+    assert created["story_facts"]["events"][0]["event_id"] == "event_001"
+    assert created["story_facts"]["events"][0]["action"]
     assert len(created["image_assets"]) == 3
     assert created["final_video"] is None
 
@@ -116,6 +127,8 @@ def test_generate_video_for_creative_task() -> None:
     payload = video_response.json()
     assert payload["current_stage"] == "finalized"
     assert len(payload["shot_list"]) == 3
+    assert payload["shot_list"][0]["shot_size"]
+    assert payload["shot_list"][0]["composition"]
     assert len(payload["video_clips"]) == 3
     assert payload["final_video"]["duration_seconds"] == 12
     assert payload["final_video"]["url"].endswith("/final_video.mp4")
@@ -125,6 +138,58 @@ def test_generate_video_for_creative_task() -> None:
 
     assert reel_response.status_code == 200
     assert reel_response.content == b"mock video bytes"
+
+
+def test_create_direct_video_task() -> None:
+    response = client.post(
+        "/api/video-tasks",
+        json={
+            "user_prompt": "黄昏的赛博城市里，女侦探林岚穿着灰色风衣，追踪一个戴银色面具的神秘人。"
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["current_stage"] == "finalized"
+    assert len(payload["image_assets"]) >= 5
+    assert len(payload["image_prompts"]) >= 5
+    assert len([asset for asset in payload["image_assets"] if asset["asset_type"] == "shot_background"]) == 3
+    assert len(payload["shot_list"]) == 3
+    shot_background_prompts = [
+        prompt for prompt in payload["image_prompts"] if prompt["target_type"] == "shot_background"
+    ]
+    assert [prompt["shot_id"] for prompt in shot_background_prompts] == [
+        shot["shot_id"] for shot in payload["shot_list"]
+    ]
+    assert payload["shot_list"][0]["shot_size"]
+    assert payload["shot_list"][0]["composition"]
+    assert len(payload["video_clips"]) == 3
+    assert payload["video_clips"][0]["preview_asset_id"] is not None
+    assert payload["final_video"]["url"].endswith("/final_video.mp4")
+
+    reel_response = client.get(payload["final_video"]["url"])
+
+    assert reel_response.status_code == 200
+    assert reel_response.content == b"mock video bytes"
+
+
+def test_retry_direct_video_task_does_not_generate_image_assets() -> None:
+    create_response = client.post(
+        "/api/video-tasks",
+        json={"user_prompt": "雨夜的城市里，神秘人穿过空旷街道。"},
+    )
+    task_id = create_response.json()["task_id"]
+
+    retry_response = client.post(f"/api/video-tasks/{task_id}/retry")
+
+    assert retry_response.status_code == 200
+    retried = retry_response.json()
+    assert retried["task_id"] == task_id
+    assert retried["current_stage"] == "finalized"
+    assert len(retried["image_assets"]) == len(retried["character_bibles"]) + 3
+    assert len(retried["image_prompts"]) == len(retried["character_bibles"]) + 3
+    assert len([asset for asset in retried["image_assets"] if asset["asset_type"] == "shot_background"]) == 3
+    assert retried["audit_log"][0]["stage"] == "retrying"
 
 
 def test_generate_video_returns_502_for_upstream_failure(monkeypatch) -> None:

@@ -1,10 +1,14 @@
+import json
 from base64 import b64encode
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+
 from app.image_adapters import (
     DashScopeImageGenerationAdapter,
     UpstreamImageGenerationError,
+    OpenAIChatImageGenerationAdapter,
     OpenAIImageGenerationAdapter,
     build_image_adapter_from_env,
     build_dashscope_image_prompt,
@@ -116,6 +120,10 @@ def test_build_openai_adapter_from_env_supports_base_url(monkeypatch) -> None:
     monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
     monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-image-2")
     monkeypatch.setenv("OPENAI_IMAGE_SIZE", "1024x1024")
+    monkeypatch.setenv("OPENAI_IMAGE_QUALITY", "high")
+    monkeypatch.setenv("OPENAI_IMAGE_OUTPUT_FORMAT", "png")
+    monkeypatch.setenv("OPENAI_IMAGE_TIMEOUT_SECONDS", "300")
+    monkeypatch.delenv("OPENAI_IMAGE_ENDPOINT", raising=False)
 
     adapter = build_image_adapter_from_env()
 
@@ -124,6 +132,188 @@ def test_build_openai_adapter_from_env_supports_base_url(monkeypatch) -> None:
     assert adapter.base_url == "https://relay.example.com/v1"
     assert adapter.model_name == "gpt-image-2"
     assert adapter.size == "1024x1024"
+    assert adapter.quality == "high"
+    assert adapter.output_format == "png"
+    assert adapter.timeout_seconds == 300
+
+
+def test_openai_image_adapter_posts_to_images_generations_and_saves_b64(
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    image_bytes = b"png bytes"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "b64_json": b64encode(image_bytes).decode("ascii"),
+                    }
+                ]
+            },
+        )
+
+    adapter = OpenAIImageGenerationAdapter(
+        api_key="relay-key",
+        base_url="https://relay.example.com/v1",
+        model_name="gpt-image-2",
+        size="1024x1024",
+        quality="high",
+        output_format="png",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/asset_001.png",
+        title="赛博猫 · 图片",
+        subtitle="霓虹街道",
+        prompt="生成一张赛博朋克风格的猫，霓虹灯街道，电影感，高细节",
+        palette=("#000", "#fff"),
+        asset_type="background",
+    )
+
+    assert (tmp_path / "task_123/asset_001.png").read_bytes() == image_bytes
+    assert str(requests[0].url) == "https://relay.example.com/v1/images/generations"
+    assert requests[0].headers["Authorization"] == "Bearer relay-key"
+    request_body = requests[0].content.decode("utf-8")
+    assert '"model":"gpt-image-2"' in request_body
+    assert '"size":"1024x1024"' in request_body
+    assert '"quality":"high"' in request_body
+    assert '"output_format":"png"' in request_body
+
+
+def test_openai_image_adapter_uses_minimal_generation_payload_by_default(
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    image_bytes = b"png bytes"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "b64_json": b64encode(image_bytes).decode("ascii"),
+                    }
+                ]
+            },
+        )
+
+    adapter = OpenAIImageGenerationAdapter(
+        api_key="relay-key",
+        base_url="https://yuansan.qzz.io/v1",
+        model_name="gpt-image-2",
+        size="1024x1024",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/asset_001.png",
+        title="长沙宣传图",
+        subtitle="城市宣传",
+        prompt="生成长沙的宣传图",
+        palette=("#000", "#fff"),
+        asset_type="background",
+    )
+
+    assert str(requests[0].url) == "https://yuansan.qzz.io/v1/images/generations"
+    assert json.loads(requests[0].content) == {
+        "model": "gpt-image-2",
+        "prompt": adapter.build_generation_prompt(
+            "生成长沙的宣传图",
+            "长沙宣传图",
+            "城市宣传",
+            "background",
+        ),
+        "size": "1024x1024",
+    }
+    assert (tmp_path / "task_123/asset_001.png").read_bytes() == image_bytes
+
+
+def test_build_openai_adapter_from_env_supports_chat_completions_image_endpoint(monkeypatch) -> None:
+    monkeypatch.setenv("IMAGE_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "relay-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-4o")
+    monkeypatch.setenv("OPENAI_IMAGE_ENDPOINT", "chat_completions")
+
+    adapter = build_image_adapter_from_env()
+
+    assert isinstance(adapter, OpenAIChatImageGenerationAdapter)
+    assert adapter.api_key == "relay-key"
+    assert adapter.base_url == "https://relay.example.com/v1"
+    assert adapter.model_name == "gpt-4o"
+
+
+def test_build_openai_adapter_from_env_uses_images_api_for_gpt_image_2_even_with_stale_chat_endpoint(monkeypatch) -> None:
+    monkeypatch.setenv("IMAGE_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "relay-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://relay.example.com/v1")
+    monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-image-2")
+    monkeypatch.setenv("OPENAI_IMAGE_ENDPOINT", "chat_completions")
+
+    adapter = build_image_adapter_from_env()
+
+    assert isinstance(adapter, OpenAIImageGenerationAdapter)
+    assert adapter.base_url == "https://relay.example.com/v1"
+    assert adapter.model_name == "gpt-image-2"
+
+
+def test_openai_chat_image_adapter_posts_to_chat_completions_and_saves_b64(
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+    image_bytes = b"png bytes"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"b64_json":"'
+                                + b64encode(image_bytes).decode("ascii")
+                                + '"}'
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    adapter = OpenAIChatImageGenerationAdapter(
+        api_key="relay-key",
+        base_url="https://relay.example.com/v1",
+        model_name="gpt-image-2",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    adapter.generate(
+        asset_root=tmp_path,
+        relative_path="task_123/asset_001.png",
+        title="艾拉 · 人物三视图",
+        subtitle="精灵弓手 / 皮甲、长弓",
+        prompt="Character turnaround sheet of 艾拉, 精灵弓手, wearing 皮甲、长弓",
+        palette=("#000", "#fff"),
+        asset_type="character_turnaround_sheet",
+    )
+
+    assert (tmp_path / "task_123/asset_001.png").read_bytes() == image_bytes
+    assert str(requests[0].url) == "https://relay.example.com/v1/chat/completions"
+    assert requests[0].headers["Authorization"] == "Bearer relay-key"
+    request_body = requests[0].content.decode("utf-8")
+    assert '"model":"gpt-image-2"' in request_body
+    assert "只返回图片" in request_body
 
 
 def test_build_dashscope_adapter_from_env(monkeypatch) -> None:
@@ -245,6 +435,33 @@ def test_build_dashscope_image_prompt_keeps_assets_distinct() -> None:
     assert len({linlan_sheet, mystery_sheet, background}) == 3
 
 
+def test_dashscope_image_prompt_uses_current_story_details() -> None:
+    hero_sheet = build_dashscope_image_prompt(
+        "Character turnaround sheet of 艾拉, 精灵弓手, 银发尖耳、绿色斗篷, wearing 皮甲、长弓, "
+        "front view, side view, back view in one image, same character, cinematic fantasy",
+        title="艾拉 · 人物三视图",
+        subtitle="精灵弓手 / 皮甲、长弓",
+        asset_type="character_turnaround_sheet",
+    )
+    forest_background = build_dashscope_image_prompt(
+        "Wide establishing background of 月光森林, 夜晚, 薄雾, 银色月光穿过树冠, "
+        "key elements: 古树, 溪流, 萤火虫, cinematic fantasy",
+        title="月光森林 · 背景图",
+        subtitle="夜晚 / 薄雾 / 银色月光穿过树冠",
+        asset_type="background",
+    )
+
+    assert "艾拉" in hero_sheet
+    assert "精灵弓手" in hero_sheet
+    assert "皮甲、长弓" in hero_sheet
+    assert "林岚" not in hero_sheet
+    assert "神秘人" not in hero_sheet
+    assert "赛博城市街道" not in forest_background
+    assert "月光森林" in forest_background
+    assert "古树, 溪流, 萤火虫" in forest_background
+    assert "夜晚 / 薄雾 / 银色月光穿过树冠" in forest_background
+
+
 def test_normalize_upstream_error_summarizes_cloudflare_html() -> None:
     html_error = """
     <!DOCTYPE html>
@@ -260,4 +477,19 @@ def test_normalize_upstream_error_summarizes_cloudflare_html() -> None:
     assert str(error) == (
         "Image relay was blocked by Cloudflare before reaching the model. "
         "Host: sharedchat.cc. Ray ID: a0848ad0a89e2f20."
+    )
+
+
+def test_normalize_upstream_error_summarizes_cloudflare_timeout() -> None:
+    error = normalize_upstream_error(
+        RuntimeError(
+            "OpenAI image request failed with 524: "
+            "<title>yuansan.qzz.io | 524: A timeout occurred</title>"
+        )
+    )
+
+    assert isinstance(error, UpstreamImageGenerationError)
+    assert str(error) == (
+        "Image relay timed out behind Cloudflare while generating the image. "
+        "Host: yuansan.qzz.io. Status: 524."
     )

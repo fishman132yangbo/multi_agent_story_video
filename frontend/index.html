@@ -34,11 +34,7 @@
           <div class="button-row">
             <button id="run-button" class="primary-button" type="button">
               <span>▶</span>
-              <span>生成图片资产</span>
-            </button>
-            <button id="video-button" class="ghost-button" type="button" disabled>
-              <span>▣</span>
-              <span>生成视频</span>
+              <span>直接生成视频</span>
             </button>
             <button id="retry-button" class="ghost-button" type="button" disabled>
               <span>↻</span>
@@ -62,8 +58,8 @@
           </div>
 
           <div class="note-block">
-            <strong>第一版说明</strong>
-            <p>当前使用本地 mock Agent 和 SVG 资产生成，流程、State、前后端交互已经按真实模型接入方式预留。</p>
+            <strong>直接视频模式</strong>
+            <p>当前主流程会生成角色资产、三张分镜背景图和最终 MP4，便于追踪每个 Agent 的结构化输出。</p>
           </div>
         </aside>
 
@@ -95,10 +91,10 @@
         <div class="section-heading">
           <div>
             <p class="section-label">Assets</p>
-            <h2>人物三视图与背景图</h2>
+            <h2>图片资产</h2>
           </div>
         </div>
-        <div id="asset-gallery" class="asset-gallery empty-state">生成后展示 mock 图片资产。</div>
+        <div id="asset-gallery" class="asset-gallery empty-state">等待图片资产生成。</div>
       </section>
 
       <section class="bottom-grid" aria-label="视频分镜和预览">
@@ -115,16 +111,16 @@
         <section class="panel reel-panel">
           <div class="panel-heading">
             <div>
-              <p class="section-label">Mock Reel</p>
+              <p class="section-label">Video</p>
               <h2>视频预览</h2>
             </div>
             <span id="video-duration" class="stage-badge">-- 秒</span>
           </div>
-          <div id="reel-preview" class="reel-preview empty-state">最终预览会使用分镜和参考资产展示。</div>
+          <div id="reel-preview" class="reel-preview empty-state">最终视频会在生成完成后展示。</div>
         </section>
       </section>
     </main>
 
-    <script src="/app.js" defer></script>
+    <script src="/app.js?v=story2video-prd-20260609" defer></script>
   </body>
 </html>

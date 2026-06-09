@@ -22,8 +22,16 @@ MANAGED_ENV_KEYS = {
     "IMAGE_PROVIDER",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
+    "OPENAI_IMAGE_ENDPOINT",
     "OPENAI_IMAGE_MODEL",
     "OPENAI_IMAGE_SIZE",
+    "OPENAI_IMAGE_QUALITY",
+    "OPENAI_IMAGE_OUTPUT_FORMAT",
+    "OPENAI_IMAGE_TIMEOUT_SECONDS",
+    "OPENAI_STORY_MODEL",
+    "OPENAI_VIDEO_API_KEY",
+    "OPENAI_VIDEO_BASE_URL",
+    "OPENAI_VIDEO_MODEL",
     "DASHSCOPE_API_KEY",
     "DASHSCOPE_BASE_URL",
     "DASHSCOPE_IMAGE_MODEL",
@@ -121,6 +129,26 @@ def create_creative_task(payload: CreativeTaskRequest) -> TaskState:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Image generation failed: {exc}") from exc
+
+
+@app.post("/api/video-tasks", response_model=TaskState)
+def create_video_task(payload: CreativeTaskRequest) -> TaskState:
+    try:
+        return story_service.create_video_task(payload.user_prompt)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Video generation failed: {exc}") from exc
+
+
+@app.post("/api/video-tasks/{task_id}/retry", response_model=TaskState)
+def retry_video_task(task_id: str) -> TaskState:
+    try:
+        return story_service.retry_video_task(task_id)
+    except StoryTaskNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Creative task not found") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Video generation failed: {exc}") from exc
 
 
 @app.get("/api/creative-tasks/{task_id}", response_model=TaskState)

@@ -11,7 +11,17 @@ class StoryCharacter(BaseModel):
     traits: list[str] = Field(default_factory=list)
 
 
+class StoryEvent(BaseModel):
+    event_id: str
+    order: int
+    summary: str
+    characters: list[str] = Field(default_factory=list)
+    location: str
+    action: str
+
+
 class StoryFacts(BaseModel):
+    events: list[StoryEvent] = Field(default_factory=list)
     characters: list[StoryCharacter]
     background: str
     time_of_day: str
@@ -58,6 +68,7 @@ class PromptSpec(BaseModel):
     target_type: str
     prompt: str
     negative_prompt: str = ""
+    shot_id: str | None = None
     character_id: str | None = None
     environment_id: str | None = None
 
@@ -83,6 +94,8 @@ class Shot(BaseModel):
     order: int
     title: str
     duration_seconds: int
+    shot_size: str
+    composition: str
     characters: list[str]
     environment_id: str
     action: str

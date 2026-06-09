@@ -5,12 +5,15 @@ from uuid import uuid4
 
 from app.agents import (
     StoryAnalysisAdapter,
+    UpstreamStoryAnalysisError,
     build_image_prompts,
+    build_video_image_prompts,
     build_storyboard,
     build_story_analysis_adapter_from_env,
     build_world_bible,
     design_backgrounds,
     design_characters,
+    parse_story,
 )
 from app.image_adapters import ImageGenerationAdapter, build_image_adapter_from_env
 from app.schemas import (
@@ -57,6 +60,18 @@ class StoryTaskService:
         self._tasks[task.task_id] = task
         return task
 
+    def create_video_task(self, user_prompt: str) -> TaskState:
+        prompt = user_prompt.strip()
+        if not prompt:
+            raise ValueError("user prompt is required")
+
+        task = TaskState(task_id=f"task_{uuid4().hex[:8]}", user_prompt=prompt)
+        self._run_story_design_pipeline(task, allow_story_analysis_fallback=True)
+        self._run_video_asset_pipeline(task)
+        self._run_video_pipeline(task, require_image_assets=True)
+        self._tasks[task.task_id] = task
+        return task
+
     def get_task(self, task_id: str) -> TaskState | None:
         return self._tasks.get(task_id)
 
@@ -70,6 +85,21 @@ class StoryTaskService:
             AuditEntry(stage="retrying", agent="Supervisor Agent", message="重新运行生成流水线")
         )
         self._run_image_pipeline(task)
+        self._tasks[task.task_id] = task
+        return task
+
+    def retry_video_task(self, task_id: str) -> TaskState:
+        existing = self.get_task(task_id)
+        if existing is None:
+            raise StoryTaskNotFoundError(f"Task {task_id} was not found")
+
+        task = TaskState(task_id=existing.task_id, user_prompt=existing.user_prompt)
+        task.audit_log.append(
+            AuditEntry(stage="retrying", agent="Supervisor Agent", message="重新生成直接视频")
+        )
+        self._run_story_design_pipeline(task, allow_story_analysis_fallback=True)
+        self._run_video_asset_pipeline(task)
+        self._run_video_pipeline(task, require_image_assets=True)
         self._tasks[task.task_id] = task
         return task
 
@@ -166,17 +196,7 @@ class StoryTaskService:
         return task
 
     def _run_image_pipeline(self, task: TaskState) -> None:
-        self._set_stage(task, "story_parsed", "Story Parser Agent", "提取人物、背景、时间、动作和推荐视频时长")
-        task.story_facts = self.story_analyzer.analyze(task.user_prompt)
-
-        self._set_stage(task, "world_bible_ready", "World Model Agent", "整理统一世界设定")
-        task.world_bible = build_world_bible(task.story_facts)
-
-        self._set_stage(task, "characters_designed", "Character Design Agent", "生成人物设定卡")
-        task.character_bibles = design_characters(task.story_facts)
-
-        self._set_stage(task, "backgrounds_designed", "Background Design Agent", "生成背景设定卡")
-        task.environment_bibles = design_backgrounds(task.story_facts)
+        self._run_story_design_pipeline(task)
 
         self._set_stage(task, "image_prompts_ready", "Prompt Engineer Agent", "生成图片资产提示词")
         task.image_prompts = build_image_prompts(task.character_bibles, task.environment_bibles)
@@ -195,17 +215,83 @@ class StoryTaskService:
             )
         )
 
-    def _run_video_pipeline(self, task: TaskState) -> None:
-        if not task.story_facts or not task.character_bibles or not task.environment_bibles or not task.image_assets:
-            raise ValueError("image assets must be generated before video generation")
+    def _run_story_design_pipeline(
+        self,
+        task: TaskState,
+        allow_story_analysis_fallback: bool = False,
+    ) -> None:
+        self._set_stage(task, "story_parsed", "Story Parser Agent", "提取人物、背景、时间、动作和推荐视频时长")
+        try:
+            task.story_facts = self.story_analyzer.analyze(task.user_prompt)
+        except UpstreamStoryAnalysisError as exc:
+            if not allow_story_analysis_fallback:
+                raise
+            task.story_facts = parse_story(task.user_prompt)
+            self._set_stage(
+                task,
+                "story_analysis_fallback",
+                "Story Parser Agent",
+                f"故事分析接口响应异常，已使用本地规则继续生成视频：{exc}",
+            )
+
+        self._set_stage(task, "world_bible_ready", "World Model Agent", "整理统一世界设定")
+        task.world_bible = build_world_bible(task.story_facts)
+
+        self._set_stage(task, "characters_designed", "Character Design Agent", "生成人物设定卡")
+        task.character_bibles = design_characters(task.story_facts)
+
+        self._set_stage(task, "backgrounds_designed", "Background Design Agent", "生成背景设定卡")
+        task.environment_bibles = design_backgrounds(task.story_facts)
+
+    def _run_video_asset_pipeline(self, task: TaskState) -> None:
+        if not task.story_facts or not task.character_bibles or not task.environment_bibles:
+            raise ValueError("story design must be generated before video asset generation")
 
         self._set_stage(task, "storyboard_ready", "Storyboard Agent", "生成三镜头分镜")
         task.shot_list = build_storyboard(
             task.story_facts,
             task.character_bibles,
             task.environment_bibles,
-            [asset.asset_id for asset in task.image_assets],
+            [],
         )
+
+        self._set_stage(task, "image_prompts_ready", "Prompt Engineer Agent", "生成2.5D视频图片资产提示词")
+        task.image_prompts = build_video_image_prompts(
+            task.character_bibles,
+            task.environment_bibles,
+            task.shot_list,
+        )
+
+        self._set_stage(task, "image_assets_generated", "Image Generation Agent", "生成角色图层和分镜背景图")
+        task.image_assets = self._generate_image_assets(task)
+        _attach_video_asset_references(task)
+
+        self._set_stage(task, "image_qa_passed", "Visual QA Agent", "检查2.5D视频图片资产完整性")
+        task.qa_results.append(
+            QAResult(
+                check_id="qa_video_image_assets",
+                target_type="image_assets",
+                target_id=task.task_id,
+                status="passed",
+                message="角色图层和分镜背景图数量完整",
+            )
+        )
+
+    def _run_video_pipeline(self, task: TaskState, require_image_assets: bool = True) -> None:
+        if not task.story_facts or not task.character_bibles or not task.environment_bibles:
+            raise ValueError("story design must be generated before video generation")
+        if require_image_assets and not task.image_assets:
+            raise ValueError("image assets must be generated before video generation")
+
+        if not task.shot_list:
+            self._set_stage(task, "storyboard_ready", "Storyboard Agent", "生成三镜头分镜")
+            task.shot_list = build_storyboard(
+                task.story_facts,
+                task.character_bibles,
+                task.environment_bibles,
+                [asset.asset_id for asset in task.image_assets],
+            )
+            _attach_video_asset_references(task)
 
         self._set_stage(task, "video_clips_generated", "Video Generation Agent", "生成视频片段")
         task.video_clips = [
@@ -249,7 +335,13 @@ class StoryTaskService:
         assets: list[ImageAsset] = []
         for index, prompt in enumerate(task.image_prompts, start=1):
             asset_id = f"asset_{index:03d}"
-            relative_path = f"{task.task_id}/{asset_id}.{self.image_adapter.file_extension}"
+            if prompt.target_type == "shot_background" and prompt.shot_id:
+                relative_path = (
+                    f"{task.task_id}/{prompt.shot_id}_background."
+                    f"{self.image_adapter.file_extension}"
+                )
+            else:
+                relative_path = f"{task.task_id}/{asset_id}.{self.image_adapter.file_extension}"
             label = _asset_label(prompt.target_type)
             if prompt.character_id:
                 character = next(item for item in task.character_bibles if item.character_id == prompt.character_id)
@@ -302,8 +394,34 @@ def _asset_label(asset_type: str) -> str:
     labels = {
         "character_turnaround_sheet": "人物三视图",
         "background": "背景图",
+        "shot_background": "分镜背景图",
     }
     return labels.get(asset_type, asset_type)
+
+
+def _attach_video_asset_references(task: TaskState) -> None:
+    character_asset_ids = [
+        asset.asset_id
+        for asset in task.image_assets
+        if asset.asset_type == "character_turnaround_sheet"
+    ]
+    shot_backgrounds = [
+        asset
+        for asset in task.image_assets
+        if asset.asset_type == "shot_background"
+    ]
+    for index, shot in enumerate(task.shot_list):
+        references: list[str] = []
+        if index < len(shot_backgrounds):
+            references.append(shot_backgrounds[index].asset_id)
+        elif shot_backgrounds:
+            references.append(shot_backgrounds[-1].asset_id)
+
+        if references:
+            references.extend(character_asset_ids)
+        elif task.image_assets:
+            references.extend(asset.asset_id for asset in task.image_assets)
+        shot.reference_assets = references
 
 
 def _build_video_generation_prompt(task: TaskState) -> str:
@@ -331,6 +449,9 @@ def _target_video_duration(task: TaskState) -> int:
 
 def _select_reference_image_url(task: TaskState) -> str | None:
     for asset in task.image_assets:
+        if asset.asset_type == "shot_background":
+            return asset.url
+    for asset in task.image_assets:
         if asset.asset_type == "background":
             return asset.url
     return task.image_assets[0].url if task.image_assets else None
@@ -338,10 +459,28 @@ def _select_reference_image_url(task: TaskState) -> str | None:
 
 def _select_reference_image_path(task: TaskState, asset_root: Path) -> Path | None:
     for asset in task.image_assets:
+        if asset.asset_type == "shot_background":
+            return asset_root / asset.file_path
+    for asset in task.image_assets:
         if asset.asset_type == "background":
             return asset_root / asset.file_path
     return asset_root / task.image_assets[0].file_path if task.image_assets else None
 
 
 def _select_reference_image_paths(task: TaskState, asset_root: Path) -> list[Path]:
-    return [asset_root / asset.file_path for asset in task.image_assets]
+    character_assets = [
+        asset for asset in task.image_assets if asset.asset_type == "character_turnaround_sheet"
+    ]
+    shot_backgrounds = [
+        asset for asset in task.image_assets if asset.asset_type == "shot_background"
+    ]
+    other_backgrounds = [
+        asset for asset in task.image_assets if asset.asset_type == "background"
+    ]
+    other_assets = [
+        asset
+        for asset in task.image_assets
+        if asset.asset_type not in {"character_turnaround_sheet", "shot_background", "background"}
+    ]
+    ordered_assets = character_assets + shot_backgrounds + other_backgrounds + other_assets
+    return [asset_root / asset.file_path for asset in ordered_assets]
